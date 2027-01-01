@@ -1,7 +1,7 @@
 """
 Tool implementations.
 
-Import all tools here so they get registered with the tools_hub on module load.
+Only @tool functions register on import. The example providers stay callable locally.
 """
 
 from tt.brain.tools.get_current_time import get_current_time

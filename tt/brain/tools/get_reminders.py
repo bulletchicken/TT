@@ -1,9 +1,6 @@
-"""Tool: get_reminders"""
-
-from tt.brain.handlers.tools_plug import tool
+"""Example data only. Keep this function unregistered until it has a provider."""
 
 
-@tool(description="Return reminders with due times.")
 def get_reminders():
     return {
         "reminders": [
@@ -11,4 +8,3 @@ def get_reminders():
             {"title": "Order groceries", "due": "today 8pm"},
         ]
     }
-

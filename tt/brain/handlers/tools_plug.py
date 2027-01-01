@@ -17,6 +17,8 @@ To add a new tool, create a file in tt/brain/tools/ and decorate a function with
 The tool is automatically available to both OpenAI and ElevenLabs.
 """
 
+from __future__ import annotations
+
 # Global registry: name -> {"the_actual_function": callable, "definition": dict}
 _REGISTRY = {}
 

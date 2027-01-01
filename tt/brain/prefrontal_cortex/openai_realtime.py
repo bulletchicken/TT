@@ -1,6 +1,7 @@
 """OpenAI Realtime API conversation controller."""
 
-import threading
+from __future__ import annotations
+
 import time
 
 import pyaudio
@@ -67,10 +68,9 @@ class RealtimeConversation:
         # Buffers for streaming data
         self.transcript_buffers = {}  # AI transcript chunks
         self.transcript_printed = set()
-        self.tool_arg_buffers = {}  # Tool call argument chunks
-        # Track completed user turns so tools can wait for transcripts
-        self.user_turn = 0
-        self.user_turn_condition = threading.Condition()
+        self.handled_tool_calls: set[str] = set()
+        self.pending_speech_id = None
+        self.user_transcripts = {}  # Most recent three audio items, in speech order.
 
     def start(self):
         # Mic audio streams over the WebRTC track; server VAD handles speech detection.

@@ -1,5 +1,7 @@
 """Handlers for transcript events (user and AI)."""
 
+from concurrent.futures import Future
+
 
 def on_ai_transcript_delta(conv, msg: dict):
     """Stream AI transcript to console."""
@@ -28,20 +30,40 @@ def on_ai_transcript_done(conv, msg: dict):
         conv.log.add_assistant(full_transcript)
 
 
+def on_speech_started(conv, msg: dict):
+    """Server VAD reserves an item ID before it commits the new question."""
+    conv.pending_speech_id = msg["item_id"]
+
+
+def on_audio_committed(conv, msg: dict):
+    """Transcripts can arrive out of order and after the tool request."""
+    item_id = msg.get("item_id")
+    if item_id == conv.pending_speech_id:
+        conv.pending_speech_id = None
+    turns = conv.user_transcripts
+    if item_id and item_id not in turns:
+        turns[item_id] = Future()
+        if len(turns) > 3:
+            turns.pop(next(iter(turns)))
+
+
+def _finish_turn(conv, msg, words):
+    turn = conv.user_transcripts.get(msg.get("item_id"))
+    if turn is not None and not turn.done():
+        turn.set_result(words)
+
+
 def on_user_transcript_completed(conv, msg: dict):
     """Handle completed user speech transcription."""
-    transcript = msg.get("transcript", "")
+    transcript = (msg.get("transcript") or "").strip()
     if transcript:
         print(f"\nUser: {transcript}")
         conv.log.add_user(transcript)
-        # Let any waiting tool calls know a user turn finished
-        if hasattr(conv, "user_turn_condition"):
-            with conv.user_turn_condition:
-                conv.user_turn += 1
-                conv.user_turn_condition.notify_all()
+    _finish_turn(conv, msg, transcript)
 
 
 def on_user_transcript_failed(conv, msg: dict):
     """Handle failed user speech transcription."""
+    _finish_turn(conv, msg, "")
     error = msg.get("error", {})
     print(f"\n⚠️  Transcription failed: {error.get('message', 'Unknown error')}")
