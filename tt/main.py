@@ -55,6 +55,7 @@ def run(backend: str = "elevenlabs"):
 
     except KeyboardInterrupt:
         print("\n[main] Shutting down.")
+    finally:
         state_mgr.transition(State.IDLE)
 
 

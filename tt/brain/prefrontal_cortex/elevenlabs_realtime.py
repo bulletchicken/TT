@@ -1,6 +1,8 @@
 """ElevenLabs Conversational AI controller."""
 
-import time
+from __future__ import annotations
+
+import threading
 
 from elevenlabs.client import ElevenLabs
 from elevenlabs.conversational_ai.conversation import Conversation, ClientTools
@@ -16,7 +18,7 @@ else:
     from tt.utils.audio_interface import PyAudioInterface as AudioInterfaceImpl
 
 
-def _build_conversation():
+def _build_conversation(on_end):
     """Create a fresh ElevenLabs Conversation instance."""
     elevenlabs = ElevenLabs(api_key=ELEVENLABS_API_KEY)
 
@@ -45,36 +47,30 @@ def _build_conversation():
         # Uncomment if you want to see latency measurements.
         callback_latency_measurement=lambda latency: print(f"Latency: {latency}ms"),
         client_tools=client_tools,
+        callback_end_session=on_end,
     )
 
 
 def play_audio(state_mgr: StateManager | None = None):
-    """
-    Start an ElevenLabs conversation session and block until it ends.
-
-    When the session finishes (session_id goes None), triggers a
-    WINDING_DOWN transition via the state manager if one was provided.
-
-    FUTURE FW integration: when session_id goes None the conversation is
-    over. This is the trigger to send an IDLE command to firmware via
-    serial to:
-      - Cut servo PWM so arms hang free (no holding torque, saves power)
-      - Disable MPU I2C comms (motion/gesture sensing not needed in idle)
-      - Power down heart rate sensor (analog/I2C reads stopped)
-    Then SW should loop back to wake word detection (Porcupine).
-    """
-    conversation = _build_conversation()
-    conversation.start_session()
-    print("Session started. Press Ctrl+C to stop.")
-
+    """Keep the wake word listener off until the conversation has shut down."""
+    ended = threading.Event()
+    conversation = _build_conversation(ended.set)
     try:
-        # Keep the process alive so tool callbacks can run; otherwise the
-        # interpreter can shut down before ElevenLabs finishes using the tool.
-        while conversation.session_id is not None:
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        print("Stopping session...")
-
-    # Session is over — trigger wind-down
-    if state_mgr:
-        state_mgr.transition(State.WINDING_DOWN)
+        conversation.start_session()
+        print("Session started. Press Ctrl+C to stop.")
+        try:
+            conversation.wait_for_session_end()
+        except KeyboardInterrupt:
+            if not ended.is_set():
+                conversation.end_session()
+            conversation.wait_for_session_end()
+            raise
+    finally:
+        # ClientTools starts in the SDK constructor, even if the connection fails.
+        if not ended.is_set():
+            conversation.end_session()
+        # A send failure can call stop() inside PortAudio's own mic callback.
+        # Finish releasing the streams here before another listener opens them.
+        conversation.audio_interface.stop()
+        if state_mgr:
+            state_mgr.transition(State.WINDING_DOWN)
