@@ -23,36 +23,46 @@ class PyAudioInterface(AudioInterface):
         self.out_stream = None
         self.output_queue = queue.Queue()
         self.stop_event = threading.Event()
+        self.output_thread = None
+        self._mic = threading.local()
+        self._lock = threading.Lock()
         self.resample_state = None
         self.ducking = False
 
     def start(self, input_callback):
-        self.input_callback = input_callback
-        self.p = pyaudio.PyAudio()
-
-        self.in_stream = self.p.open(
-            format=pyaudio.paInt16, channels=1, rate=ELEVENLABS_RATE,
-            input=True, frames_per_buffer=4000,
-            stream_callback=self._on_mic_data,
-        )
-        self.out_stream = self.p.open(
-            format=pyaudio.paInt16, channels=1, rate=self.hw_rate, output=True,
-        )
-        threading.Thread(target=self._play_loop, daemon=True).start()
+        with self._lock:
+            if self.stop_event.is_set():
+                return
+            self.input_callback = input_callback
+            self.p = pyaudio.PyAudio()
+            self.in_stream = self.p.open(
+                format=pyaudio.paInt16, channels=1, rate=ELEVENLABS_RATE,
+                input=True, frames_per_buffer=4000,
+                stream_callback=self._on_mic_data, start=False,
+            )
+            self.out_stream = self.p.open(
+                format=pyaudio.paInt16, channels=1, rate=self.hw_rate, output=True,
+            )
+            self.output_thread = threading.Thread(target=self._play_loop, daemon=True)
+            self.output_thread.start()
+            self.in_stream.start_stream()
 
     def stop(self):
-        if self.should_stop:
-            self.should_stop.set()
-        if self.output_thread:
-            self.output_thread.join()
-        if self.in_stream:
-            self.in_stream.stop_stream()
-            self.in_stream.close()
-        if self.out_stream:
-            self.out_stream.stop_stream()
-            self.out_stream.close()
-        if self.p:
-            self.p.terminate()
+        self.stop_event.set()
+        if getattr(self._mic, "in_callback", False):
+            # PortAudio cannot close the stream from its own callback.
+            return
+        with self._lock:
+            if self.output_thread:
+                self.output_thread.join()
+                self.output_thread = None
+            if self.p:
+                for stream in (self.in_stream, self.out_stream):
+                    if stream:
+                        stream.stop_stream()
+                        stream.close()
+                self.p.terminate()
+                self.p = None
 
     def output(self, audio: bytes):
         # Resample 16kHz → hardware rate
@@ -80,6 +90,12 @@ class PyAudioInterface(AudioInterface):
                 self.ducking = False
 
     def _on_mic_data(self, in_data, frame_count, time_info, status):
-        data = audioop.mul(in_data, 2, 0.1) if self.ducking else in_data
-        self.input_callback(data)
-        return (None, pyaudio.paContinue)
+        if self.stop_event.is_set():
+            return (None, pyaudio.paComplete)
+        self._mic.in_callback = True
+        try:
+            data = audioop.mul(in_data, 2, 0.1) if self.ducking else in_data
+            self.input_callback(data)
+        finally:
+            self._mic.in_callback = False
+        return (None, pyaudio.paComplete if self.stop_event.is_set() else pyaudio.paContinue)
