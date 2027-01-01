@@ -2,6 +2,7 @@
 
 import json
 import threading
+from concurrent.futures import TimeoutError
 
 from tt.brain.handlers.tools_plug import run_tool
 
@@ -23,28 +24,25 @@ def on_response_done(conv, msg: dict):
         calls.append(item)
 
     if calls:
-        threading.Thread(target=_run_calls, args=(conv, calls), daemon=True).start()
+        # A new utterance can start while a slow tool is running.
+        turns = tuple(conv.user_transcripts.values())
+        threading.Thread(target=_run_calls, args=(conv, calls, turns), daemon=True).start()
 
 
-def _memory_args(conv):
-    # The voice transcript can arrive just after the model calls get_memories.
-    condition = getattr(conv, "user_turn_condition", None)
-    if condition:
-        with condition:
-            start_turn = conv.user_turn
-            condition.wait_for(
-                lambda: conv.user_turn > start_turn or not conv.running,
-                timeout=1.0,
-            )
-    user_messages = [
-        entry.get("content", "")
-        for entry in reversed(conv.log.messages)
-        if entry.get("role") == "user"
-    ][:3]
-    return {"message": " ".join(reversed(user_messages)).strip()}
+def _memory_query(turns):
+    if not turns:
+        return ""
+    try:
+        current = turns[-1].result(timeout=1.0)
+    except TimeoutError:
+        return ""
+    if not current:
+        return ""
+    previous = [turn.result() for turn in turns[:-1] if turn.done()]
+    return " ".join(filter(None, [*previous, current]))
 
 
-def _execute(conv, item):
+def _execute(conv, item, turns):
     try:
         args = json.loads(item.get("arguments"))
     except (TypeError, json.JSONDecodeError):
@@ -54,22 +52,26 @@ def _execute(conv, item):
 
     name = item.get("name")
     if name == "get_memories":
-        args = _memory_args(conv)
+        message = _memory_query(turns)
+        if not message:
+            return {"error": "No transcript for this question. Ask the user to repeat it."}
+        args = {"message": message}
     if not conv.running:
         return None
 
     conv.log.add_tool_call(name, args)
     try:
         return run_tool(name, args)
-    except Exception as exc:
-        return {"error": str(exc)}
+    except Exception:
+        # Provider exceptions can contain request details or credentials.
+        return {"error": "Tool failed. Tell the user the result is unavailable."}
 
 
-def _run_calls(conv, calls):
+def _run_calls(conv, calls, turns):
     for item in calls:
         if not conv.running:
             return
-        output = _execute(conv, item)
+        output = _execute(conv, item, turns)
         if not conv.running:
             return
         try:
@@ -87,6 +89,6 @@ def _run_calls(conv, calls):
             },
         })
 
-    # A continuation per call would start overlapping replies on multi-tool turns.
-    if conv.running:
+    # Resume once per batch, unless newer speech already started another turn.
+    if conv.running and tuple(conv.user_transcripts.values()) == turns:
         conv.sock.send({"type": "response.create"})

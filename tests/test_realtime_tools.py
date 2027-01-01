@@ -1,8 +1,10 @@
 """Replay Realtime events without an audio device, API key, or network."""
 
 import json
+import sys
 import threading
 import unittest
+from concurrent.futures import TimeoutError
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -27,6 +29,7 @@ class RealtimeToolsTest(unittest.TestCase):
             log=Mock(messages=[]),
             sock=Mock(),
             handled_tool_calls=set(),
+            user_transcripts={},
         )
         run = patch.object(tools, "run_tool", return_value={"ok": True})
         self.run_tool = run.start()
@@ -112,16 +115,71 @@ class RealtimeToolsTest(unittest.TestCase):
         self.run_tool.assert_called_once()
         self.assertEqual(self.sent(), [])
 
-    def test_memory_query_uses_recent_user_turns_only(self):
-        self.conv.log.messages = [
-            {"role": "user", "content": "first"},
-            {"role": "user", "content": "second"},
-            {"role": "assistant", "content": "ignore"},
-            {"role": "user", "content": "third"},
-            {"role": "user", "content": "fourth"},
-        ]
+    def commit_audio(self, item):
+        find_and_run(self.conv, {"type": "input_audio_buffer.committed", "item_id": item})
+
+    def transcribe(self, item, words):
+        find_and_run(self.conv, {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": item, "transcript": words,
+        })
+
+    def test_memory_query_uses_last_three_turns_in_speech_order(self):
+        for item in ("a", "b", "c", "d"):
+            self.commit_audio(item)
+        for item, words in (("a", "first"), ("c", "third"), ("b", "second"), ("d", "fourth")):
+            self.transcribe(item, words)
         self.done(function(name="get_memories", arguments="{}"))
         self.run_tool.assert_called_once_with("get_memories", {"message": "second third fourth"})
+
+    def test_failed_transcription_never_searches_the_previous_question(self):
+        self.commit_audio("a")
+        self.transcribe("a", "old question")
+        self.commit_audio("b")
+        find_and_run(self.conv, {
+            "type": "conversation.item.input_audio_transcription.failed", "item_id": "b",
+        })
+        self.done(function(name="get_memories", arguments="{}"))
+        self.run_tool.assert_not_called()
+        error, resume = self.sent()
+        self.assertIn("error", json.loads(error["item"]["output"]))
+        self.assertEqual(resume, {"type": "response.create"})
+
+    def test_new_question_prevents_a_slow_tool_from_starting_a_second_reply(self):
+        self.commit_audio("a")
+        self.transcribe("a", "old question")
+
+        def new_question(*args):
+            self.commit_audio("b")
+            self.transcribe("b", "new question")
+            return {"ok": True}
+
+        self.run_tool.side_effect = new_question
+        self.done(function())
+        self.assertEqual([m["type"] for m in self.sent()], ["conversation.item.create"])
+
+    def test_missing_transcript_times_out_and_other_calls_continue(self):
+        self.commit_audio("a")
+        waiting = self.conv.user_transcripts["a"]
+        with patch.object(waiting, "result", side_effect=TimeoutError):
+            self.done(function(name="get_memories", arguments="{}"), function("next"))
+        first, second, resume = self.sent()
+        self.assertIn("error", json.loads(first["item"]["output"]))
+        self.assertEqual(second["item"]["call_id"], "next")
+        self.assertEqual(resume, {"type": "response.create"})
+        self.run_tool.assert_called_once_with("get_weather", {"city": "Toronto"})
+
+    def test_provider_error_details_are_not_read_back(self):
+        self.run_tool.side_effect = RuntimeError("sensitive provider response")
+        self.done(function())
+        result, resume = self.sent()
+        self.assertNotIn("sensitive provider response", str(result))
+        self.assertIn("error", json.loads(result["item"]["output"]))
+
+    def test_memory_without_speech_does_not_request_an_embedding(self):
+        self.done(function(name="get_memories", arguments="{}"))
+        self.run_tool.assert_not_called()
+        self.assertEqual(self.sent()[-1], {"type": "response.create"})
 
     def test_incomplete_call_in_finished_turn_is_ignored(self):
         self.done({**function(), "status": "incomplete"})
@@ -138,6 +196,42 @@ class RealtimeToolsTest(unittest.TestCase):
 
 
 class RealtimeWorkerTest(unittest.TestCase):
+    def test_worker_waits_for_its_own_transcript(self):
+        waiting, resumed = threading.Event(), threading.Event()
+        conv = SimpleNamespace(
+            running=True, log=Mock(), sock=Mock(), handled_tool_calls=set(), user_transcripts={},
+        )
+        def send(msg):
+            if msg["type"] == "response.create":
+                resumed.set()
+
+        conv.sock.send.side_effect = send
+        find_and_run(conv, {"type": "input_audio_buffer.committed", "item_id": "first"})
+        first = conv.user_transcripts["first"]
+        original = first.result
+
+        def wait_for_speech(timeout):
+            waiting.set()
+            return original(timeout)
+
+        run = Mock(return_value={})
+        with patch.object(first, "result", wait_for_speech), patch.object(tools, "run_tool", run):
+            find_and_run(conv, {
+                "type": "response.done",
+                "response": {
+                    "status": "completed",
+                    "output": [function(name="get_memories", arguments="{}")],
+                },
+            })
+            self.assertTrue(waiting.wait(timeout=1))
+            for item, text in (("other", "ignore"), ("first", "my interview")):
+                find_and_run(conv, {
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": item, "transcript": text,
+                })
+            self.assertTrue(resumed.wait(timeout=2))
+            run.assert_called_once_with("get_memories", {"message": "my interview"})
+
     @patch.dict(tools_plug._REGISTRY, clear=True)
     def test_worker_reports_unknown_tool_then_runs_a_registered_tool(self):
         @tools_plug.tool(description="Echo a city")
@@ -153,7 +247,8 @@ class RealtimeWorkerTest(unittest.TestCase):
                 resumed.set()
 
         conv = SimpleNamespace(
-            running=True, log=Mock(), sock=SimpleNamespace(send=send), handled_tool_calls=set()
+            running=True, log=Mock(), sock=SimpleNamespace(send=send),
+            handled_tool_calls=set(), user_transcripts={},
         )
         find_and_run(conv, {
             "type": "response.done",
@@ -168,3 +263,19 @@ class RealtimeWorkerTest(unittest.TestCase):
         self.assertEqual(succeeded["item"]["call_id"], "known")
         self.assertEqual(json.loads(succeeded["item"]["output"]), {"city": "Toronto"})
         self.assertEqual(resume, {"type": "response.create"})
+
+
+class BuiltinToolsTest(unittest.TestCase):
+    @patch.dict(tools_plug._REGISTRY, clear=True)
+    def test_sample_data_is_not_advertised_or_executed_as_live(self):
+        with patch.dict(sys.modules, {"tt.brain.hippocampus.recall": Mock()}):
+            import tt.brain.tools
+
+            definitions = tools_plug.get_tool_definitions()
+            self.assertEqual({d["name"] for d in definitions}, {"get_memories", "get_current_time"})
+            client = Mock()
+            tools_plug.register_with_elevenlabs(client)
+            names = {c.args[0] for c in client.register.call_args_list}
+            self.assertEqual(names, {"get_memories", "get_current_time"})
+            with self.assertRaises(ValueError):
+                tools_plug.run_tool("get_weather", {"city": "Toronto"})

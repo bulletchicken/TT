@@ -9,8 +9,8 @@ from tt.brain.tools.utils.recency import describe_recency
 
 @tool(
     description=(
-        "Use this frequently to stay grounded in past conversations. "
-        "When in doubt, call this tool to retrieve context and improve your answers."
+        "Search earlier conversations for a missing detail the user refers to. "
+        "The recent speech is supplied automatically. No arguments needed."
     ),
 )
 def get_memories(message: str):

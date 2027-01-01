@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 import time
 
 import pyaudio
@@ -70,9 +69,7 @@ class RealtimeConversation:
         self.transcript_buffers = {}  # AI transcript chunks
         self.transcript_printed = set()
         self.handled_tool_calls: set[str] = set()
-        # Track completed user turns so tools can wait for transcripts
-        self.user_turn = 0
-        self.user_turn_condition = threading.Condition()
+        self.user_transcripts = {}  # Most recent three audio items, in speech order.
 
     def start(self):
         # Mic audio streams over the WebRTC track; server VAD handles speech detection.

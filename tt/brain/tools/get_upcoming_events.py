@@ -1,9 +1,6 @@
-"""Tool: get_upcoming_events"""
-
-from tt.brain.handlers.tools_plug import tool
+"""Example data only. Keep this function unregistered until it has a provider."""
 
 
-@tool(description="Return upcoming calendar events for the day.")
 def get_upcoming_events():
     return {
         "events": [
@@ -12,4 +9,3 @@ def get_upcoming_events():
             {"title": "1:1 with Jamie", "time": "15:00", "location": "Cafe patio"},
         ]
     }
-

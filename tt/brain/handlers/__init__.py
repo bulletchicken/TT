@@ -10,6 +10,7 @@ from tt.brain.handlers.audio import on_audio_done
 from tt.brain.handlers.transcript import (
     on_ai_transcript_delta,
     on_ai_transcript_done,
+    on_audio_committed,
     on_user_transcript_completed,
     on_user_transcript_failed,
 )
@@ -22,6 +23,7 @@ HANDLERS = {
     "response.output_audio.done": on_audio_done,
     "response.output_audio_transcript.delta": on_ai_transcript_delta,
     "response.output_audio_transcript.done": on_ai_transcript_done,
+    "input_audio_buffer.committed": on_audio_committed,
     "conversation.item.input_audio_transcription.completed": on_user_transcript_completed,
     "conversation.item.input_audio_transcription.failed": on_user_transcript_failed,
     "response.done": on_response_done,
