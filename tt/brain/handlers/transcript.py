@@ -30,9 +30,16 @@ def on_ai_transcript_done(conv, msg: dict):
         conv.log.add_assistant(full_transcript)
 
 
+def on_speech_started(conv, msg: dict):
+    """Server VAD reserves an item ID before it commits the new question."""
+    conv.pending_speech_id = msg["item_id"]
+
+
 def on_audio_committed(conv, msg: dict):
     """Transcripts can arrive out of order and after the tool request."""
     item_id = msg.get("item_id")
+    if item_id == conv.pending_speech_id:
+        conv.pending_speech_id = None
     turns = conv.user_transcripts
     if item_id and item_id not in turns:
         turns[item_id] = Future()

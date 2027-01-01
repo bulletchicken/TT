@@ -69,6 +69,7 @@ class RealtimeConversation:
         self.transcript_buffers = {}  # AI transcript chunks
         self.transcript_printed = set()
         self.handled_tool_calls: set[str] = set()
+        self.pending_speech_id = None
         self.user_transcripts = {}  # Most recent three audio items, in speech order.
 
     def start(self):

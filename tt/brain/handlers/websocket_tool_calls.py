@@ -89,6 +89,12 @@ def _run_calls(conv, calls, turns):
             },
         })
 
-    # Resume once per batch, unless newer speech already started another turn.
-    if conv.running and tuple(conv.user_transcripts.values()) == turns:
-        conv.sock.send({"type": "response.create"})
+    # Check on the event loop. Speech can start while the reply is queued.
+    def can_resume():
+        return (
+            conv.running
+            and conv.pending_speech_id is None
+            and tuple(conv.user_transcripts.values()) == turns
+        )
+
+    conv.sock.send({"type": "response.create"}, when=can_resume)

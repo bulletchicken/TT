@@ -12,6 +12,21 @@ from tt.brain.handlers import find_and_run, tools_plug
 from tt.brain.handlers import websocket_tool_calls as tools
 
 
+def channel(receive, dispatch=lambda f, *args: f(*args)):
+    """Run the real send path with an offline data channel and a controlled event loop."""
+    modules = {
+        "av": Mock(), "httpx": Mock(),
+        "aiortc": Mock(MediaStreamTrack=object),
+        "aiortc.mediastreams": SimpleNamespace(MediaStreamError=Exception),
+    }
+    with patch.dict(sys.modules, modules):
+        from tt.utils.realtime_webrtc import RealtimeWebRTC
+    sock = RealtimeWebRTC.__new__(RealtimeWebRTC)
+    sock._dc = SimpleNamespace(send=lambda raw: receive(json.loads(raw)))
+    sock._loop = SimpleNamespace(call_soon_threadsafe=dispatch)
+    return sock
+
+
 def function(call_id="call1", name="get_weather", arguments='{"city":"Toronto"}'):
     return {
         "type": "function_call",
@@ -24,11 +39,13 @@ def function(call_id="call1", name="get_weather", arguments='{"city":"Toronto"}'
 
 class RealtimeToolsTest(unittest.TestCase):
     def setUp(self):
+        self.messages = []
         self.conv = SimpleNamespace(
             running=True,
             log=Mock(messages=[]),
-            sock=Mock(),
+            sock=channel(self.messages.append),
             handled_tool_calls=set(),
+            pending_speech_id=None,
             user_transcripts={},
         )
         run = patch.object(tools, "run_tool", return_value={"ok": True})
@@ -48,7 +65,7 @@ class RealtimeToolsTest(unittest.TestCase):
         })
 
     def sent(self):
-        return [args.args[0] for args in self.conv.sock.send.call_args_list]
+        return self.messages
 
     def stream(self):
         event = {"call_id": "call1", "name": "get_weather"}
@@ -158,6 +175,49 @@ class RealtimeToolsTest(unittest.TestCase):
         self.done(function())
         self.assertEqual([m["type"] for m in self.sent()], ["conversation.item.create"])
 
+    def start_speech(self, item):
+        find_and_run(self.conv, {"type": "input_audio_buffer.speech_started", "item_id": item})
+
+    def test_cancelled_playback_does_not_clear_the_interruption(self):
+        self.start_speech("new")
+        find_and_run(self.conv, {"type": "response.output_audio.done"})
+        self.done(status="cancelled")
+        self.assertEqual(self.sent(), [])
+
+    def test_tool_returns_its_result_without_talking_over_the_next_question(self):
+        self.commit_audio("old")
+
+        def interrupt(*args):
+            self.start_speech("new")
+            return {"ok": True}
+
+        self.run_tool.side_effect = interrupt
+        self.done(function())
+        self.assertEqual([m["type"] for m in self.sent()], ["conversation.item.create"])
+        self.assertEqual(self.sent()[0]["item"]["call_id"], "call1")
+
+        self.run_tool.side_effect = None
+        self.commit_audio("new")
+        self.done(function("call2"))
+        self.assertEqual(self.sent()[1]["item"]["call_id"], "call2")
+        self.assertEqual(self.sent()[2:], [{"type": "response.create"}])
+
+    def test_late_commit_for_previous_speech_does_not_end_the_interruption(self):
+        self.start_speech("new")
+        self.commit_audio("old")
+        find_and_run(self.conv, {"type": "input_audio_buffer.speech_stopped", "item_id": "new"})
+        self.done(function())
+        self.assertEqual([m["type"] for m in self.sent()], ["conversation.item.create"])
+
+    def test_speech_can_start_after_the_worker_queues_its_reply(self):
+        queued = []
+        self.conv.sock = channel(self.messages.append, lambda f, *args: queued.append((f, args)))
+        self.done(function())
+        self.start_speech("new")
+        for callback, args in queued:
+            callback(*args)
+        self.assertEqual([m["type"] for m in self.sent()], ["conversation.item.create"])
+
     def test_missing_transcript_times_out_and_other_calls_continue(self):
         self.commit_audio("a")
         waiting = self.conv.user_transcripts["a"]
@@ -199,13 +259,15 @@ class RealtimeWorkerTest(unittest.TestCase):
     def test_worker_waits_for_its_own_transcript(self):
         waiting, resumed = threading.Event(), threading.Event()
         conv = SimpleNamespace(
-            running=True, log=Mock(), sock=Mock(), handled_tool_calls=set(), user_transcripts={},
+            running=True, log=Mock(), handled_tool_calls=set(),
+            pending_speech_id=None, user_transcripts={},
         )
+
         def send(msg):
             if msg["type"] == "response.create":
                 resumed.set()
 
-        conv.sock.send.side_effect = send
+        conv.sock = channel(send)
         find_and_run(conv, {"type": "input_audio_buffer.committed", "item_id": "first"})
         first = conv.user_transcripts["first"]
         original = first.result
@@ -247,7 +309,7 @@ class RealtimeWorkerTest(unittest.TestCase):
                 resumed.set()
 
         conv = SimpleNamespace(
-            running=True, log=Mock(), sock=SimpleNamespace(send=send),
+            running=True, log=Mock(), sock=channel(send), pending_speech_id=None,
             handled_tool_calls=set(), user_transcripts={},
         )
         find_and_run(conv, {

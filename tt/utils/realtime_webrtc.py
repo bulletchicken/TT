@@ -159,13 +159,16 @@ class RealtimeWebRTC:
             self._held = bytearray()
         self._buffering = False
 
-    def send(self, obj: dict):
+    def send(self, obj: dict, *, when=None):
+        """Evaluate the optional predicate on the same loop as incoming events."""
         try:
-            self._loop.call_soon_threadsafe(self._send, json.dumps(obj))
+            self._loop.call_soon_threadsafe(self._send, json.dumps(obj), when)
         except RuntimeError as e:  # loop already closed
             print("Send error:", e)
 
-    def _send(self, raw):
+    def _send(self, raw, when):
+        if when is not None and not when():
+            return
         try:
             self._dc.send(raw)
         except Exception as e:
