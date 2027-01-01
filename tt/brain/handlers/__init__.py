@@ -13,10 +13,7 @@ from tt.brain.handlers.transcript import (
     on_user_transcript_completed,
     on_user_transcript_failed,
 )
-from tt.brain.handlers.websocket_tool_calls import (
-    on_function_call_args_delta,
-    on_function_call_args_done,
-)
+from tt.brain.handlers.websocket_tool_calls import on_response_done
 
 
 # Handler registry: maps event type -> handler function
@@ -27,8 +24,7 @@ HANDLERS = {
     "response.output_audio_transcript.done": on_ai_transcript_done,
     "conversation.item.input_audio_transcription.completed": on_user_transcript_completed,
     "conversation.item.input_audio_transcription.failed": on_user_transcript_failed,
-    "response.function_call_arguments.delta": on_function_call_args_delta,
-    "response.function_call_arguments.done": on_function_call_args_done,
+    "response.done": on_response_done,
 }
 
 

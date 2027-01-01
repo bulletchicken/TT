@@ -1,5 +1,7 @@
 """OpenAI Realtime API conversation controller."""
 
+from __future__ import annotations
+
 import threading
 import time
 
@@ -67,7 +69,7 @@ class RealtimeConversation:
         # Buffers for streaming data
         self.transcript_buffers = {}  # AI transcript chunks
         self.transcript_printed = set()
-        self.tool_arg_buffers = {}  # Tool call argument chunks
+        self.handled_tool_calls: set[str] = set()
         # Track completed user turns so tools can wait for transcripts
         self.user_turn = 0
         self.user_turn_condition = threading.Condition()
